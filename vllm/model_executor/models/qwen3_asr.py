@@ -462,6 +462,19 @@ class Qwen3ASRForConditionalGeneration(
             aftercnn_lens,
         )
 
+    def _prepare_audio_encoder_gather_inputs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Expose padded CNN output and CPU lengths for backend graph gather."""
+        audio_input = self._parse_and_validate_audio_input(**dict(mm_kwargs))
+        assert audio_input is not None
+        feature_lens = audio_input["audio_feature_lengths"]
+        return self.audio_tower._prepare_padded_encoder_inputs(
+            audio_input["input_features"].to(self.audio_tower.dtype),
+            feature_lens,
+            _get_feat_extract_output_lengths(feature_lens),
+        )
+
     def prepare_encoder_cudagraph_replay_buffers(
         self,
         mm_kwargs: dict[str, Any],

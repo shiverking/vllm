@@ -468,6 +468,35 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         torch.Tensor | None,
         torch.Tensor,
     ]:
+        padded_embed, chunk_lengths, sequence_lengths = (
+            self._prepare_padded_encoder_inputs(
+                input_features, feature_lens, aftercnn_lens
+            )
+        )
+        lengths_device = chunk_lengths.to(device=padded_embed.device, non_blocking=True)
+        indices = torch.arange(padded_embed.shape[1], device=padded_embed.device)
+        mask = indices.unsqueeze(0) < lengths_device.unsqueeze(1)
+        hidden_states = padded_embed[mask]
+        cu_seqlens = async_tensor_h2d(
+            [0, *sequence_lengths.tolist()],
+            dtype=torch.int32,
+            device=hidden_states.device,
+        ).cumsum(-1, dtype=torch.int32)
+        max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
+        return hidden_states, cu_seqlens, max_seqlen, sequence_lengths
+
+    def _prepare_padded_encoder_inputs(
+        self,
+        input_features: torch.Tensor,
+        feature_lens: torch.Tensor,
+        aftercnn_lens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return CNN output plus CPU chunk/attention lengths, before compaction.
+
+        A backend can gather valid tokens inside its body graph without creating
+        a device boolean mask or uploading otherwise unused cumulative lengths.
+        The eager caller keeps the original boolean-indexing path.
+        """
         feature_lens_cpu = feature_lens.to(device="cpu", dtype=torch.long)
         aftercnn_lens_cpu = aftercnn_lens.to(device="cpu", dtype=torch.long)
         chunk_num = torch.ceil(feature_lens_cpu / (self.n_window * 2)).long()
@@ -490,24 +519,14 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
 
         feature_lens_after_cnn = self._get_cnn_output_lengths(chunk_lengths)
         max_len_after_cnn = int(feature_lens_after_cnn.max())
-        feature_lens_after_cnn_device = feature_lens_after_cnn.to(
-            device=padded_feature.device, non_blocking=True
-        )
-        indices = torch.arange(max_len_after_cnn, device=padded_feature.device)
-        padded_mask_after_cnn = (
-            indices.unsqueeze(0) < feature_lens_after_cnn_device.unsqueeze(1)
-        )
 
         # Add channel dimension for conv2d
         padded_feature = padded_feature.unsqueeze(1)
         padded_embed = self._forward_cnn_frontend(padded_feature)
 
-        # Extract valid hidden states and compute cu_seqlens
-        hidden_states = padded_embed[padded_mask_after_cnn]
-
         # Compute cumulative sequence lengths for chunked attention
         cu_chunk_lens = [0]
-        window_aftercnn = padded_mask_after_cnn.shape[-1] * (
+        window_aftercnn = max_len_after_cnn * (
             self.n_window_infer // (self.n_window * 2)
         )
         for cnn_len in aftercnn_lens_cpu.tolist():
@@ -517,12 +536,7 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
             if remainder:
                 cu_chunk_lens.append(remainder)
         sequence_lengths = self._build_sequence_lengths(cu_chunk_lens)
-        cu_seqlens = async_tensor_h2d(
-            cu_chunk_lens, dtype=torch.int32, device=hidden_states.device
-        ).cumsum(-1, dtype=torch.int32)
-
-        max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
-        return hidden_states, cu_seqlens, max_seqlen, sequence_lengths
+        return padded_embed, feature_lens_after_cnn, sequence_lengths
 
     def _forward_cnn_frontend(self, padded_feature: torch.Tensor) -> torch.Tensor:
         """Encode independent chunks; packing and valid-token selection stay outside.
