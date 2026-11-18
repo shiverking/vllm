@@ -221,6 +221,7 @@ class Attention(nn.Module, AttentionLayerBase):
             sliding_window = None
 
         vllm_config = get_current_vllm_config()
+        kv_cache_dtype: str
         if cache_config is not None:
             kv_cache_dtype = cache_config.cache_dtype
             calculate_kv_scales = cache_config.calculate_kv_scales
@@ -271,6 +272,25 @@ class Attention(nn.Module, AttentionLayerBase):
                 prefix,
                 kv_cache_dtype,
                 sliding_window,
+            )
+
+        mixed_mode = (
+            getattr(cache_config, "kv_cache_mixed_mode", None)
+            if cache_config is not None
+            else None
+        )
+        if mixed_mode not in (None, "off") and attn_type == AttentionType.DECODER:
+            from vllm.config.mixed_kv import get_mixed_kv_layer_dtype
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            layer_idx = extract_layer_index(prefix)
+            kv_cache_dtype = get_mixed_kv_layer_dtype(mixed_mode, layer_idx)
+            calculate_kv_scales = False
+            logger.info_once(
+                "Mixed KV profile=%s layer=%s cache_dtype=%s",
+                mixed_mode,
+                prefix,
+                kv_cache_dtype,
             )
 
         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(

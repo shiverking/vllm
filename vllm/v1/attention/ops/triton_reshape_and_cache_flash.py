@@ -174,6 +174,8 @@ def _reshape_cache_per_token_head(
     HEAD_SIZE_PADDED: tl.constexpr,  # next_power_of_2(max(head_size, head_size_v))
     QUANT_MAX: tl.constexpr = 127.0,
     QUANT_MIN: tl.constexpr = -128.0,
+    QUANTIZE_K: tl.constexpr = True,
+    QUANTIZE_V: tl.constexpr = True,
 ):
     tok = tl.program_id(0)
     head = tl.program_id(1)
@@ -195,16 +197,18 @@ def _reshape_cache_per_token_head(
         other=0.0,
     ).to(tl.float32)
 
-    k_scale = tl.maximum(tl.max(tl.abs(k_h)) / QUANT_MAX, 1e-6)
-    tl.store(
-        k_scale_cache_ptr
-        + blk * stride_ks_blk
-        + slot_in_blk * stride_ks_slot
-        + head * stride_ks_head,
-        k_scale,
-    )
-
-    k_q = tl.clamp(k_h * (1.0 / k_scale), QUANT_MIN, QUANT_MAX)
+    if QUANTIZE_K:
+        k_scale = tl.maximum(tl.max(tl.abs(k_h)) / QUANT_MAX, 1e-6)
+        tl.store(
+            k_scale_cache_ptr
+            + blk * stride_ks_blk
+            + slot_in_blk * stride_ks_slot
+            + head * stride_ks_head,
+            k_scale,
+        )
+        k_q = tl.clamp(k_h * (1.0 / k_scale), QUANT_MIN, QUANT_MAX)
+    else:
+        k_q = k_h
     tl.store(
         key_cache_ptr
         + blk * stride_kc_blk
@@ -223,16 +227,18 @@ def _reshape_cache_per_token_head(
         other=0.0,
     ).to(tl.float32)
 
-    v_scale = tl.maximum(tl.max(tl.abs(v_h)) / QUANT_MAX, 1e-6)
-    tl.store(
-        v_scale_cache_ptr
-        + blk * stride_vs_blk
-        + slot_in_blk * stride_vs_slot
-        + head * stride_vs_head,
-        v_scale,
-    )
-
-    v_q = tl.clamp(v_h * (1.0 / v_scale), QUANT_MIN, QUANT_MAX)
+    if QUANTIZE_V:
+        v_scale = tl.maximum(tl.max(tl.abs(v_h)) / QUANT_MAX, 1e-6)
+        tl.store(
+            v_scale_cache_ptr
+            + blk * stride_vs_blk
+            + slot_in_blk * stride_vs_slot
+            + head * stride_vs_head,
+            v_scale,
+        )
+        v_q = tl.clamp(v_h * (1.0 / v_scale), QUANT_MIN, QUANT_MAX)
+    else:
+        v_q = v_h
     tl.store(
         value_cache_ptr
         + blk * stride_vc_blk
@@ -257,8 +263,8 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
     value: torch.Tensor,  # [num_tokens, num_kv_heads, head_size_v]
     key_cache: torch.Tensor,  # [num_blocks, block_size, num_kv_heads, head_size]
     value_cache: torch.Tensor,  # [num_blocks, block_size, num_kv_heads, head_size_v]
-    k_scale_cache: torch.Tensor,  # [num_blocks, block_size, num_kv_heads] float32
-    v_scale_cache: torch.Tensor,  # [num_blocks, block_size, num_kv_heads] float32
+    k_scale_cache: torch.Tensor | None,
+    v_scale_cache: torch.Tensor | None,
     slot_mapping: torch.Tensor,  # [num_tokens]
 ):
     """Quantize key/value per (token, head) and write to paged cache.
@@ -270,7 +276,11 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
     The quantization range (QUANT_MAX, QUANT_MIN) is derived from the
     cache tensor dtype so the same code path works for int8 and fp8.
     """
-    cache_dtype = key_cache.dtype
+    quantize_k = k_scale_cache is not None
+    quantize_v = v_scale_cache is not None
+    if not (quantize_k or quantize_v):
+        raise ValueError("Per-token-head cache update needs a quantized K or V branch")
+    cache_dtype = key_cache.dtype if quantize_k else value_cache.dtype
     quant_params = _PER_TOKEN_HEAD_QUANT_PARAMS.get(cache_dtype)
     if quant_params is None:
         raise ValueError(
@@ -278,6 +288,14 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
             f"{cache_dtype}.  Supported: {list(_PER_TOKEN_HEAD_QUANT_PARAMS)}"
         )
     quant_max, quant_min = quant_params
+    if quantize_k and quantize_v and key_cache.dtype != value_cache.dtype:
+        raise ValueError("Both quantized cache branches must use the same dtype")
+    if not quantize_k and key_cache.dtype != key.dtype:
+        raise ValueError("Unquantized K cache must preserve the input dtype")
+    if not quantize_v and value_cache.dtype != value.dtype:
+        raise ValueError("Unquantized V cache must preserve the input dtype")
+    ks = k_scale_cache.stride() if k_scale_cache is not None else (0, 0, 0)
+    vs = v_scale_cache.stride() if v_scale_cache is not None else (0, 0, 0)
 
     num_tokens, num_kv_heads, head_size = key.shape
     head_size_v = value.shape[2]
@@ -295,8 +313,8 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
         value_ptr=value,
         key_cache_ptr=key_cache,
         value_cache_ptr=value_cache,
-        k_scale_cache_ptr=k_scale_cache,
-        v_scale_cache_ptr=v_scale_cache,
+        k_scale_cache_ptr=k_scale_cache if quantize_k else key_cache,
+        v_scale_cache_ptr=v_scale_cache if quantize_v else value_cache,
         slot_mapping_ptr=slot_mapping,
         stride_key_tok=key.stride(0),
         stride_key_head=key.stride(1),
@@ -308,18 +326,20 @@ def triton_reshape_and_cache_flash_per_token_head_quant(
         stride_vc_blk=value_cache.stride(0),
         stride_vc_slot=value_cache.stride(1),
         stride_vc_head=value_cache.stride(2),
-        stride_ks_blk=k_scale_cache.stride(0),
-        stride_ks_slot=k_scale_cache.stride(1),
-        stride_ks_head=k_scale_cache.stride(2),
-        stride_vs_blk=v_scale_cache.stride(0),
-        stride_vs_slot=v_scale_cache.stride(1),
-        stride_vs_head=v_scale_cache.stride(2),
+        stride_ks_blk=ks[0],
+        stride_ks_slot=ks[1],
+        stride_ks_head=ks[2],
+        stride_vs_blk=vs[0],
+        stride_vs_slot=vs[1],
+        stride_vs_head=vs[2],
         block_size=block_size,
         head_size=head_size,
         head_size_v=head_size_v,
         HEAD_SIZE_PADDED=head_size_padded,
         QUANT_MAX=quant_max,
         QUANT_MIN=quant_min,
+        QUANTIZE_K=quantize_k,
+        QUANTIZE_V=quantize_v,
         num_warps=num_warps,
     )
 

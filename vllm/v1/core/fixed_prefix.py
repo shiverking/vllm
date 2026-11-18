@@ -44,10 +44,6 @@ class FixedPrefixRegistry:
         if not token_ids or len(token_ids) >= self.manager.max_model_len:
             raise ValueError("Invalid prefix length")
         managers = self.manager.coordinator.single_type_managers
-        sizes = {m.block_size for m in managers}
-        if len(sizes) != 1:
-            raise ValueError("Fixed prefix requires equal hybrid block sizes")
-        size = sizes.pop()
         required = 0
         for m in managers:
             spec = m.kv_cache_spec
@@ -56,7 +52,7 @@ class FixedPrefixRegistry:
                     raise ValueError("Requires align mode without speculation")
                 required += 1
             elif type(spec) is FullAttentionSpec:
-                required += (len(token_ids) + size - 1) // size
+                required += (len(token_ids) + m.block_size - 1) // m.block_size
             else:
                 raise ValueError(f"Unsupported cache specification: {type(spec)}")
         if (
@@ -69,7 +65,7 @@ class FixedPrefixRegistry:
             "salt": cache_salt,
             "blocks": None,
             "reserved_blocks": required,
-            "block_size": size,
+            "block_sizes": [m.block_size for m in managers],
             "state": "warming",
             "users": set(),
         }

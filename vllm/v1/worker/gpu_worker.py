@@ -115,6 +115,12 @@ class AsyncIntermediateTensors(IntermediateTensors):
 
 
 class Worker(WorkerBase):
+    def get_mixed_kv_cache_metrics(self) -> dict:
+        """Return read-only cache allocation details for deployment diagnostics."""
+        from vllm.v1.worker.mixed_kv_metrics import get_mixed_kv_cache_metrics
+
+        return get_mixed_kv_cache_metrics(self.model_runner)
+
     def __init__(
         self,
         vllm_config: VllmConfig,

@@ -7,6 +7,7 @@ from typing import Any, ClassVar, Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from vllm.config.mixed_kv import MixedKVMode
 from vllm.config.utils import config
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import (
@@ -30,6 +31,8 @@ CacheDType = Literal[
     "turboquant_k3v4_nc",
     "turboquant_3bit_nc",
     "int8_per_token_head",
+    "int8_k_bf16_v_per_token_head",
+    "bf16_k_int8_v_per_token_head",
     "fp8_per_token_head",
     "nvfp4",
 ]
@@ -80,6 +83,13 @@ class CacheConfig:
     bfloat16 instead, this is an invalid option for models that do not default
     to fp8.
     """
+    kv_cache_mixed_mode: MixedKVMode | None = None
+    """Fixed Qwen3.5-9B K/V precision profile: gentle (3 INT8 branches),
+    balanced (4), aggressive (6), or off. If omitted, balanced is selected
+    automatically for the calibrated Qwen3.5-9B BF16 decoder; other models
+    keep their ordinary cache behavior. Profiles use native per-token/head
+    INT8 scales, preserve BF16 on all other branches, and keep GDN recurrent
+    state FP32. The mode is fixed at engine startup, not per request."""
     is_attention_free: bool = False
     """Whether the model is attention-free. This is primarily set in
     `ModelConfig` and that value should be manually duplicated here."""

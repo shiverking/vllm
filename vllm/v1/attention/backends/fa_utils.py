@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from functools import cache
+from importlib import import_module
 from typing import Any
 
 import vllm.envs as envs
@@ -17,10 +19,25 @@ _ROCM_FLASH_ATTN_AVAILABLE = False
 
 if current_platform.is_cuda():
     from vllm._custom_ops import reshape_and_cache_flash
-    from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
-        flash_attn_varlen_func,
-        get_scheduler_metadata,
-    )
+
+    @cache
+    def _get_cuda_flash_attn_callable(name: str):
+        """Load the optional CUDA extension only when FA is requested."""
+        try:
+            module = import_module("vllm.vllm_flash_attn")
+            return getattr(module, name)
+        except (ImportError, OSError, AttributeError) as exc:
+            raise ImportError(
+                "The CUDA FlashAttention backend is unavailable or incompatible "
+                "with this PyTorch installation. Install matching FlashAttention "
+                "extensions, or select TRITON_ATTN / TORCH_SDPA instead."
+            ) from exc
+
+    def flash_attn_varlen_func(*args: Any, **kwargs: Any) -> Any:
+        return _get_cuda_flash_attn_callable("flash_attn_varlen_func")(*args, **kwargs)
+
+    def get_scheduler_metadata(*args: Any, **kwargs: Any) -> Any:
+        return _get_cuda_flash_attn_callable("get_scheduler_metadata")(*args, **kwargs)
 
 elif current_platform.is_xpu():
     from vllm import _custom_ops as ops
@@ -69,6 +86,11 @@ def get_flash_attn_version(
             fa_version_unsupported_reason,
             is_fa_version_supported,
         )
+
+        # An optional backend can be absent while vision RoPE and other
+        # attention implementations remain usable on the same platform.
+        if not any(is_fa_version_supported(version) for version in (2, 3, 4)):
+            return None
 
         device_capability = current_platform.get_device_capability()
 
@@ -240,8 +262,14 @@ def is_flash_attn_varlen_func_available() -> bool:
     Returns:
         bool: True if a working flash_attn_varlen_func implementation is available.
     """
-    if current_platform.is_cuda() or current_platform.is_xpu():
-        # CUDA and XPU always have flash_attn_varlen_func available
+    if current_platform.is_cuda():
+        try:
+            _get_cuda_flash_attn_callable("flash_attn_varlen_func")
+        except ImportError:
+            return False
+        return True
+
+    if current_platform.is_xpu():
         return True
 
     if current_platform.is_rocm():

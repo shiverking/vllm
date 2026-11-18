@@ -4,7 +4,7 @@
 
 from http import HTTPStatus
 
-from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from vllm.entrypoints.openai.chat_completion.batch_serving import OpenAIServingChatBatch
@@ -27,6 +27,33 @@ logger = init_logger(__name__)
 
 router = APIRouter()
 ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL = "endpoint-load-metrics-format"
+
+
+@router.get("/v1/kv-cache/mixed-config")
+async def mixed_kv_config(raw_request: Request, runtime: bool = False):
+    """Inspect the engine's startup profile and optionally its real cache pages."""
+    from vllm.config.mixed_kv import get_mixed_kv_quantized_branches
+
+    state = raw_request.app.state
+    cache = state.vllm_config.cache_config
+    result = {
+        "mode": cache.kv_cache_mixed_mode or "off",
+        "quantized_branches": [
+            list(t) for t in get_mixed_kv_quantized_branches(cache.kv_cache_mixed_mode)
+        ],
+        "base_cache_dtype": cache.cache_dtype,
+        "kv_cache_memory_bytes": cache.kv_cache_memory_bytes,
+        "mamba_cache_dtype": cache.mamba_cache_dtype,
+        "mamba_ssm_cache_dtype": cache.mamba_ssm_cache_dtype,
+        "configuration_scope": "engine startup; restart to change cache storage layout",
+    }
+    if runtime:
+        if state.engine_client is None:
+            raise HTTPException(503, "No inference engine is attached")
+        result["workers"] = await state.engine_client.collective_rpc(
+            "get_mixed_kv_cache_metrics"
+        )
+    return result
 
 
 def chat(request: Request) -> OpenAIServingChat | None:

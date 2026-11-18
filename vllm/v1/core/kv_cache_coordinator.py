@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
+    MambaSpec,
     SlidingWindowSpec,
 )
 from vllm.v1.request import Request
@@ -79,10 +80,15 @@ class KVCacheCoordinator(ABC):
         self.kv_cache_config = kv_cache_config
         self.max_model_len = max_model_len
         self.enable_caching = enable_caching
-        # The scheduling granularity (LCM of all group block sizes), must be a multiple
-        # of the hash_block_size and the block size of each group.
+        # Token-page scheduling granularity must be a multiple of hash_block_size
+        # and each paged group's block size. Mamba none uses a whole-sequence
+        # sentinel, so it does not impose a token-alignment constraint.
         assert scheduler_block_size % hash_block_size == 0 and all(
             scheduler_block_size % g.kv_cache_spec.block_size == 0
+            or (
+                isinstance(g.kv_cache_spec, MambaSpec)
+                and g.kv_cache_spec.mamba_cache_mode == "none"
+            )
             for g in kv_cache_config.kv_cache_groups
         )
         self.scheduler_block_size = scheduler_block_size

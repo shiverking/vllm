@@ -1152,6 +1152,14 @@ class GPUModelRunner(
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
             self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+        if scheduler_output.fixed_prefix_copies:
+            from vllm.v1.worker.fixed_prefix_utils import copy_fixed_prefix_pages
+
+            copy_fixed_prefix_pages(
+                scheduler_output.fixed_prefix_copies,
+                self.kv_cache_config.kv_cache_groups,
+                self.compilation_config.static_forward_context,
+            )
 
         # Free the cached encoder outputs.
         for mm_hash in scheduler_output.free_encoder_mm_hashes:
@@ -7081,12 +7089,18 @@ class GPUModelRunner(
                     else:
                         shape_block_size = kernel_block_size
 
+                    cache_dtype_str: str = self.cache_config.cache_dtype
+                    if getattr(self.cache_config, "kv_cache_mixed_mode", None) not in (
+                        None,
+                        "off",
+                    ):
+                        cache_dtype_str = kv_cache_spec.kv_quant_mode.cache_dtype_str
                     kv_cache_shape = attn_backend.get_kv_cache_shape(
                         kernel_num_blocks,
                         shape_block_size,
                         kv_cache_spec.num_kv_heads,
                         kv_cache_spec.head_size,
-                        cache_dtype_str=self.cache_config.cache_dtype,
+                        cache_dtype_str=cache_dtype_str,
                     )
                     dtype = kv_cache_spec.dtype
                     try:
@@ -7180,11 +7194,17 @@ class GPUModelRunner(
             kv_cache_spec = group.kv_cache_spec
             if not isinstance(kv_cache_spec, AttentionSpec):
                 continue
+            cache_dtype_str: str = self.cache_config.cache_dtype
+            if getattr(self.cache_config, "kv_cache_mixed_mode", None) not in (
+                None,
+                "off",
+            ):
+                cache_dtype_str = kv_cache_spec.kv_quant_mode.cache_dtype_str
             block_dim = group.backend.get_kv_cache_block_dim(
                 kernel_block_sizes[group.kv_cache_group_id],
                 kv_cache_spec.num_kv_heads,
                 kv_cache_spec.head_size,
-                cache_dtype_str=self.cache_config.cache_dtype,
+                cache_dtype_str=cache_dtype_str,
             )
             # block_dim: 0 means (num_blocks, 2, ...); 1 means (2, num_blocks, ...).
             if block_dim == 0:
@@ -7215,7 +7235,10 @@ class GPUModelRunner(
 
         # Try creating KV caches optimized for kv-connector transfers
         cache_dtype = self.cache_config.cache_dtype
-        if self.use_uniform_kv_cache(self.attn_groups, cache_dtype):
+        mixed_mode = getattr(self.cache_config, "kv_cache_mixed_mode", None)
+        if mixed_mode in (None, "off") and self.use_uniform_kv_cache(
+            self.attn_groups, cache_dtype
+        ):
             kv_caches, cross_layers_kv_cache, attn_backend = (
                 self.allocate_uniform_kv_caches(
                     kv_cache_config,

@@ -21,19 +21,33 @@ if os.path.islink(_cute_dir) and "flash_attn" not in sys.modules:
     sys.modules["flash_attn"] = _fa_mod
 
 from vllm.vllm_flash_attn.flash_attn_interface import (  # noqa: E402
-    FA2_AVAILABLE,
-    FA3_AVAILABLE,
+    FA2_AVAILABLE as FA2_AVAILABLE,
+)
+from vllm.vllm_flash_attn.flash_attn_interface import (  # noqa: E402
+    FA3_AVAILABLE as FA3_AVAILABLE,
+)
+from vllm.vllm_flash_attn.flash_attn_interface import (  # noqa: E402
     fa_version_unsupported_reason,
-    flash_attn_varlen_func,
-    get_scheduler_metadata,
     is_fa_version_supported,
 )
 
-if not (FA2_AVAILABLE or FA3_AVAILABLE):
-    raise ImportError(
-        "vllm.vllm_flash_attn requires the CUDA flash attention extensions "
-        "(_vllm_fa2_C or _vllm_fa3_C). On ROCm, use upstream flash_attn."
-    )
+
+def __getattr__(name):
+    # Pure Triton helpers, including vision RoPE, live below this package and
+    # do not require the optional FlashAttention C++ extensions. Validate the
+    # extensions only when an actual attention entry point is requested.
+    if name in ("flash_attn_varlen_func", "get_scheduler_metadata"):
+        if not any(is_fa_version_supported(version) for version in (2, 3, 4)):
+            raise ImportError(
+                "CUDA FlashAttention is unavailable: install compatible "
+                "_vllm_fa2_C/_vllm_fa3_C extensions or a supported FA4 backend. "
+                "Pure Triton helpers can be used independently."
+            )
+        from . import flash_attn_interface
+
+        return getattr(flash_attn_interface, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "fa_version_unsupported_reason",

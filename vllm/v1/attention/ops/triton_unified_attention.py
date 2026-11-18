@@ -272,7 +272,12 @@ def kernel_unified_attention(
     USE_TD_QO: tl.constexpr = False,
     Q_IS_FP8: tl.constexpr = False,
 ):
-    USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = KV_QUANT_MODE >= 2
+    USE_K_TOKEN_HEAD_SCALES: tl.constexpr = (
+        KV_QUANT_MODE == 2 or KV_QUANT_MODE == 3 or KV_QUANT_MODE == 5
+    )
+    USE_V_TOKEN_HEAD_SCALES: tl.constexpr = (
+        KV_QUANT_MODE == 2 or KV_QUANT_MODE == 3 or KV_QUANT_MODE == 6
+    )
     USE_FP8_Q_DESCALE: tl.constexpr = KV_QUANT_MODE == 1 and Q_IS_FP8
 
     if USE_TD:
@@ -470,7 +475,7 @@ def kernel_unified_attention(
         V = _cast_kv_tile(V_load, Q, v_scale, KV_QUANT_MODE)
 
         # Per-(token, head) scales for INT8 / FP8 per-token-head modes.
-        if USE_PER_TOKEN_HEAD_SCALES:
+        if USE_K_TOKEN_HEAD_SCALES:
             scale_idx = (
                 physical_block_idx * stride_ks_blk
                 + (seq_offset % BLOCK_SIZE) * stride_ks_slot
@@ -479,6 +484,7 @@ def kernel_unified_attention(
             k_token_head_scales = tl.load(
                 k_scale_cache_ptr + scale_idx, mask=tile_mask, other=1.0
             )
+        if USE_V_TOKEN_HEAD_SCALES:
             v_scale_idx = (
                 physical_block_idx * stride_vs_blk
                 + (seq_offset % BLOCK_SIZE) * stride_vs_slot
@@ -503,7 +509,7 @@ def kernel_unified_attention(
 
         # S : (BLOCK_M, TILE_SIZE)
         S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
-        if USE_PER_TOKEN_HEAD_SCALES:
+        if USE_K_TOKEN_HEAD_SCALES:
             # Per-token-head quant: fuse softmax_scale with per-head k_scale
             # to avoid a separate BLOCK_M × TILE_SIZE multiply on S.
             S += tl.dot(Q, K) * (score_scale * k_token_head_scales[None, :])
@@ -537,7 +543,7 @@ def kernel_unified_attention(
                 V,
                 0.0,
             )
-        if USE_PER_TOKEN_HEAD_SCALES:
+        if USE_V_TOKEN_HEAD_SCALES:
             # Per-token-head quant: apply v_scale to P instead of V.
             P_v = (P * v_token_head_scales[None, :]).to(V.dtype)
             acc += tl.dot(P_v, V)
@@ -806,14 +812,20 @@ def unified_attention(
     if sinks is not None:
         assert sinks.shape[0] == q.shape[1], "Sinks must be num_query_heads size"
 
-    use_per_token_head_scales = kv_quant_mode in (
+    use_k_token_head_scales = kv_quant_mode in (
         KVQuantMode.INT8_PER_TOKEN_HEAD,
         KVQuantMode.FP8_PER_TOKEN_HEAD,
+        KVQuantMode.INT8_K_BF16_V_PER_TOKEN_HEAD,
     )
-    if use_per_token_head_scales:
-        assert k_scale_cache is not None and v_scale_cache is not None, (
-            f"{kv_quant_mode.name} requires k_scale_cache / v_scale_cache"
-        )
+    use_v_token_head_scales = kv_quant_mode in (
+        KVQuantMode.INT8_PER_TOKEN_HEAD,
+        KVQuantMode.FP8_PER_TOKEN_HEAD,
+        KVQuantMode.BF16_K_INT8_V_PER_TOKEN_HEAD,
+    )
+    if use_k_token_head_scales:
+        assert k_scale_cache is not None, f"{kv_quant_mode.name} requires K scales"
+    if use_v_token_head_scales:
+        assert v_scale_cache is not None, f"{kv_quant_mode.name} requires V scales"
 
     use_mm_prefix = False
     max_mm_ranges = 0
@@ -936,18 +948,20 @@ def unified_attention(
     # caches and their strides are required arguments; non-per-token-head
     # modes pass dummy zeros (the code path is dead-code eliminated by
     # the ``USE_PER_TOKEN_HEAD_SCALES`` constexpr branch in the kernel).
-    if use_per_token_head_scales:
+    if use_k_token_head_scales:
         ks_strides = k_scale_cache.stride()
-        vs_strides = v_scale_cache.stride()
         ks_blk, ks_slot, ks_head = ks_strides[0], ks_strides[1], ks_strides[2]
-        vs_blk, vs_slot, vs_head = vs_strides[0], vs_strides[1], vs_strides[2]
         k_scale_ptr = k_scale_cache
-        v_scale_ptr = v_scale_cache
     else:
         ks_blk = ks_slot = ks_head = 0
-        vs_blk = vs_slot = vs_head = 0
         # Pass the K cache as a stand-in pointer; never dereferenced.
         k_scale_ptr = k
+    if use_v_token_head_scales:
+        vs_strides = v_scale_cache.stride()
+        vs_blk, vs_slot, vs_head = vs_strides[0], vs_strides[1], vs_strides[2]
+        v_scale_ptr = v_scale_cache
+    else:
+        vs_blk = vs_slot = vs_head = 0
         v_scale_ptr = v
     # 3D needs real segm tensors; 2D never touches them but Triton wants
     # a non-null pointer.  Reuse ``out`` as the placeholder.

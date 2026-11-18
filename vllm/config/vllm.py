@@ -40,6 +40,10 @@ from .kv_transfer import KVTransferConfig
 from .load import LoadConfig
 from .lora import LoRAConfig
 from .mamba import MambaConfig
+from .mixed_kv import (
+    get_mixed_kv_quantized_branches,
+    resolve_mixed_kv_mode,
+)
 from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
@@ -844,11 +848,64 @@ class VllmConfig:
             "expandable_segments is automatically disabled)."
         )
 
+    def _resolve_mixed_kv_profile(self) -> None:
+        """Resolve a calibrated model profile before backend verification."""
+        model = self.model_config
+        cache = self.cache_config
+        if (
+            cache.kv_cache_mixed_mode is None
+            and model is not None
+            and model.dtype != torch.bfloat16
+        ):
+            cache.kv_cache_mixed_mode = "off"
+            return
+        mode = resolve_mixed_kv_mode(
+            cache.kv_cache_mixed_mode,
+            getattr(model, "hf_text_config", None),
+            cache.cache_dtype,
+        )
+        cache.kv_cache_mixed_mode = mode
+        if mode == "off":
+            return
+        if model is None or model.dtype != torch.bfloat16:
+            raise ValueError("Mixed KV profiles require BF16 model dtype.")
+        if cache.kv_cache_dtype_skip_layers:
+            raise ValueError(
+                "--kv-cache-mixed-mode defines a complete fixed profile and "
+                "cannot be combined with --kv-cache-dtype-skip-layers."
+            )
+        if cache.mamba_cache_dtype not in ("auto", "bfloat16"):
+            raise ValueError("Mixed KV profiles require BF16 GDN conv cache.")
+        if cache.mamba_ssm_cache_dtype not in ("auto", "float32"):
+            raise ValueError("Mixed KV profiles require FP32 GDN recurrent cache.")
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        if self.attention_config.backend not in (
+            None,
+            AttentionBackendEnum.TRITON_ATTN,
+        ):
+            raise ValueError("Mixed KV profiles require TRITON_ATTN backend.")
+        self.attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+        cache.cache_dtype = "bfloat16"
+        cache.mamba_cache_dtype = "bfloat16"
+        cache.mamba_ssm_cache_dtype = "float32"
+        logger.info(
+            "Qwen3.5-9B mixed KV profile=%s; INT8 branches=%s; "
+            "other K/V=BF16, GDN conv=BF16, GDN recurrent=FP32.",
+            mode,
+            ",".join(
+                f"{layer}{branch}"
+                for layer, branch in get_mixed_kv_quantized_branches(mode)
+            ),
+        )
+
     def __post_init__(self):
         """Verify configs are valid & consistent with each other."""
 
         # To give each torch profile run a unique instance name.
         self.instance_id = f"{time.time_ns()}"
+
+        self._resolve_mixed_kv_profile()
 
         if self.performance_mode != "balanced":
             logger.info_once("Performance mode set to '%s'.", self.performance_mode)
@@ -1967,6 +2024,7 @@ class VllmConfig:
             f"enforce_eager={self.model_config.enforce_eager}, "
             f"enable_return_routed_experts={self.model_config.enable_return_routed_experts}, "  # noqa
             f"kv_cache_dtype={self.cache_config.cache_dtype}, "
+            f"kv_cache_mixed_mode={self.cache_config.kv_cache_mixed_mode}, "
             f"device_config={self.device_config.device}, "
             f"structured_outputs_config={self.structured_outputs_config!r}, "
             f"observability_config={self.observability_config!r}, "

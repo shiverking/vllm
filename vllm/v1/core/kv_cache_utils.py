@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
     SlidingWindowMLASpec,
@@ -601,7 +602,9 @@ def resolve_kv_cache_block_sizes(
     - ``scheduler_block_size`` is the token-alignment invariant used by the
       scheduler (e.g. for ``num_computed_tokens`` rounding). Single group:
       ``cache_config.block_size * dcp * pcp``. Multiple groups: LCM of every
-      group's block size — context parallelism is not supported here.
+      group's block size — context parallelism is not supported here. Mixed KV
+      profiles exclude GDN ``none`` states: their block size is a whole-sequence
+      sentinel, not token-page granularity.
     - ``hash_block_size`` is the granularity at which ``Request.block_hashes``
       is computed. Single group: equals scheduler block size. Multiple groups:
       ``cache_config.hash_block_size`` override if set, else the GCD of group
@@ -625,7 +628,16 @@ def resolve_kv_cache_block_sizes(
             "support context parallelism (dcp_world_size/pcp_world_size > 1)."
         )
 
-    group_block_sizes = [g.kv_cache_spec.block_size for g in groups]
+    mixed_mode = getattr(cache_config, "kv_cache_mixed_mode", None)
+    group_block_sizes = [
+        g.kv_cache_spec.block_size
+        for g in groups
+        if not (
+            mixed_mode not in (None, "off")
+            and isinstance(g.kv_cache_spec, MambaSpec)
+            and g.kv_cache_spec.mamba_cache_mode == "none"
+        )
+    ]
     scheduler_block_size = math.lcm(*group_block_sizes)
 
     # Block hashes are only consumed by prefix caching and KV connectors
@@ -1628,6 +1640,103 @@ def _annotate_eagle_groups_deepseek_v4(
             break
 
 
+def _get_mixed_kv_cache_groups(
+    vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+) -> list[KVCacheGroupSpec] | None:
+    """Align native mixed K/V pages while retaining compact token capacity.
+
+    The physical block pool requires equal page bytes. A BF16 page stores B
+    tokens, a one-branch INT8 page stores 4B/3, and a both-branch INT8 page
+    stores 2B. Scales add a small final page padding; they do not cause an INT8
+    branch to consume a BF16-sized slot for every token. GDN payloads are padded
+    to that common physical page without changing their state dtype or cadence.
+    """
+    cache = vllm_config.cache_config
+    if getattr(cache, "kv_cache_mixed_mode", None) in (None, "off"):
+        return None
+    attention = {
+        name: spec
+        for name, spec in kv_cache_spec.items()
+        if type(spec) is FullAttentionSpec
+    }
+    mamba = {
+        name: spec
+        for name, spec in kv_cache_spec.items()
+        if isinstance(spec, MambaSpec)
+    }
+    if not attention or not mamba or len(attention) + len(mamba) != len(kv_cache_spec):
+        raise ValueError(
+            "Mixed KV profiles require ordinary full-attention and GDN cache "
+            "specs. Disable the profile for unsupported cache-layer types."
+        )
+    bf16 = next(
+        (spec for spec in attention.values() if spec.kv_quant_mode == KVQuantMode.NONE),
+        None,
+    )
+    if bf16 is None:
+        raise ValueError("Mixed KV profiles require retained BF16 attention layers.")
+    bf16_bytes_per_token = replace(
+        bf16, block_size=1, page_size_padded=None
+    ).page_size_bytes
+    mamba_bytes = max(
+        replace(spec, page_size_padded=None).page_size_bytes for spec in mamba.values()
+    )
+    # B, 4B/3 and 2B must all be divisible by the Triton tile size 16,
+    # hence B is a multiple of 48. Keep each prefix checkpoint interval M
+    # dividing their common alignment 4B: B must be a multiple of M/gcd(M,4).
+    # A none-mode state has no token checkpoint interval and imposes no extra
+    # condition. Choose the smallest page that also holds the raw GDN state.
+    base_alignment = math.lcm(
+        48,
+        *(
+            spec.block_size // math.gcd(spec.block_size, 4)
+            for spec in mamba.values()
+            if spec.mamba_cache_mode != "none"
+        ),
+    )
+    base_block_size = round_up(cdiv(mamba_bytes, bf16_bytes_per_token), base_alignment)
+    if cache.user_specified_block_size:
+        requested = cache.block_size
+        if requested % base_alignment or requested < base_block_size:
+            raise ValueError(
+                "Mixed KV profiles require --block-size to be omitted or set "
+                f"to a multiple of {base_alignment}, large enough for the GDN state "
+                f"(at least {base_block_size}); got {requested}."
+            )
+        base_block_size = requested
+    aligned: dict[str, FullAttentionSpec | MambaSpec] = {}
+    for name, spec in attention.items():
+        if spec.kv_quant_mode == KVQuantMode.NONE:
+            block_size = base_block_size
+        elif spec.kv_quant_mode.is_asymmetric:
+            block_size = base_block_size * 4 // 3
+        elif spec.kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD:
+            block_size = base_block_size * 2
+        else:
+            raise ValueError("Mixed KV profiles support BF16 and native INT8 only.")
+        aligned[name] = replace(spec, block_size=block_size, page_size_padded=None)
+    aligned.update(
+        (name, replace(spec, page_size_padded=None)) for name, spec in mamba.items()
+    )
+    common_page_size = max(spec.page_size_bytes for spec in aligned.values())
+    aligned = {
+        name: replace(spec, page_size_padded=common_page_size)
+        for name, spec in aligned.items()
+    }
+    logger.info(
+        "Mixed KV page layout: BF16=%d tokens, one-branch INT8=%d tokens, "
+        "both-branch INT8=%d tokens, common page=%d bytes; no layer padding.",
+        base_block_size,
+        base_block_size * 4 // 3,
+        base_block_size * 2,
+        common_page_size,
+    )
+    # One layer per group avoids padding e.g. 5 BF16 layers to 6 merely because
+    # another precision type has 3 layers. Identical specs are still coalesced
+    # for metadata/prefix lookup by the cache coordinator.
+    return [KVCacheGroupSpec([name], aligned[name]) for name in kv_cache_spec]
+
+
 def get_kv_cache_groups(
     vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
 ) -> list[KVCacheGroupSpec]:
@@ -1648,6 +1757,9 @@ def get_kv_cache_groups(
         # This returns an empty list to allow for the KVCacheManager to handle
         # attention free models.
         return []
+
+    if mixed_groups := _get_mixed_kv_cache_groups(vllm_config, kv_cache_spec):
+        return mixed_groups
 
     if is_kv_cache_spec_uniform(kv_cache_spec):
         # KV cache of all layers are the same, which is true for

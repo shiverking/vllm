@@ -31,6 +31,7 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.utils import get_kv_cache_layout
+from vllm.v1.attention.ops.triton_mixed_kv import mixed_kv_cache_views
 from vllm.v1.attention.ops.triton_prefill_attention import context_attention_fwd
 from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
@@ -278,6 +279,8 @@ class TritonAttentionBackend(AttentionBackend):
         "fp8_e4m3",
         "fp8_e5m2",
         "int8_per_token_head",
+        "int8_k_bf16_v_per_token_head",
+        "bf16_k_int8_v_per_token_head",
         "fp8_per_token_head",
     ]
 
@@ -315,6 +318,10 @@ class TritonAttentionBackend(AttentionBackend):
     ) -> tuple[int, ...]:
         if block_size % 16 != 0:
             raise ValueError("Block size must be a multiple of 16.")
+        if get_kv_quant_mode(cache_dtype_str).is_asymmetric:
+            if head_size % 4:
+                raise ValueError("Asymmetric INT8/BF16 requires head_size % 4 == 0")
+            return (num_blocks, 1, block_size, num_kv_heads, 3 * head_size + 4)
         if kv_cache_uses_per_token_head_scales(cache_dtype_str):
             # Pad head_size by sizeof(float32)/sizeof(cache_dtype) so
             # the per-head scale fits inline.  The backend extracts
@@ -394,6 +401,17 @@ class TritonAttentionImpl(AttentionImpl):
     _k_scale_cache: torch.Tensor | None = None
     _v_scale_cache: torch.Tensor | None = None
 
+    def _mixed_cache_views(self, kv_cache: torch.Tensor):
+        signature = (kv_cache.data_ptr(), kv_cache.shape, kv_cache.stride())
+        if getattr(self, "_mixed_cache_signature", None) != signature:
+            self._mixed_views = mixed_kv_cache_views(
+                kv_cache,
+                self.head_size,
+                self._kv_quant_mode == KVQuantMode.INT8_K_BF16_V_PER_TOKEN_HEAD,
+            )
+            self._mixed_cache_signature = signature
+        return self._mixed_views
+
     def _ensure_scale_caches(self, kv_cache: torch.Tensor) -> None:
         """Extract per-head scale views from the padded head dimension.
 
@@ -404,7 +422,8 @@ class TritonAttentionImpl(AttentionImpl):
 
         Scale shape: ``(num_blocks, block_size, num_kv_heads)``
         """
-        if self._k_scale_cache is not None:
+        signature = (kv_cache.data_ptr(), kv_cache.shape, kv_cache.stride())
+        if getattr(self, "_scale_cache_signature", None) == signature:
             return
         from vllm.utils.torch_utils import get_dtype_size
 
@@ -418,33 +437,34 @@ class TritonAttentionImpl(AttentionImpl):
             raw
         )
 
-        # In the raw bytes, each (block, kv_half, slot, head) occupies
-        # padded_hs * dtype_sz bytes.  The scale float32 sits at byte
-        # offset hs * dtype_sz within that region.
-        kv_half_bytes = block_size * nkv * padded_hs * dtype_sz
-        full_block_f32 = 2 * kv_half_bytes // 4  # stride between blocks
-        slot_f32 = nkv * padded_hs * dtype_sz // 4  # stride between slots
-        head_f32 = padded_hs * dtype_sz // 4  # stride between heads
-        scale_off_f32 = hs * dtype_sz // 4  # offset to scale within head
+        # Respect allocator page padding and HND permutations. The cache may
+        # also be a view with a nonzero offset inside its raw allocation.
+        byte_strides = tuple(kv_cache.stride(i) * dtype_sz for i in (0, 2, 3))
+        scale_byte_offset = (kv_cache.storage_offset() + hs) * dtype_sz
+        assert scale_byte_offset % 4 == 0
+        assert all(stride % 4 == 0 for stride in byte_strides)
+        scale_strides = tuple(stride // 4 for stride in byte_strides)
+        scale_off_f32 = scale_byte_offset // 4
 
         # K scales: kv_half=0
         self._k_scale_cache = torch.as_strided(
             base_f32,
             size=(num_blocks, block_size, nkv),
-            stride=(full_block_f32, slot_f32, head_f32),
+            stride=scale_strides,
             storage_offset=scale_off_f32,
         )
         self._k_scale_cache.fill_(1.0)
 
-        # V scales: kv_half=1, offset by kv_half_bytes
-        v_base_f32 = kv_half_bytes // 4
+        # V scales: kv_half=1, using the allocator's actual K/V stride.
+        v_base_f32 = kv_cache.stride(1) * dtype_sz // 4
         self._v_scale_cache = torch.as_strided(
             base_f32,
             size=(num_blocks, block_size, nkv),
-            stride=(full_block_f32, slot_f32, head_f32),
+            stride=scale_strides,
             storage_offset=v_base_f32 + scale_off_f32,
         )
         self._v_scale_cache.fill_(1.0)
+        self._scale_cache_signature = signature
 
     def fused_output_quant_supported(self, quant_key: QuantKey):
         return quant_key == kFp8StaticTensorSym
@@ -580,7 +600,12 @@ class TritonAttentionImpl(AttentionImpl):
             )
 
         # Per-token-head quantized KV cache: use separate scale caches.
-        if self._is_per_token_head_quant:
+        if self._kv_quant_mode.is_asymmetric:
+            key_cache, value_cache, k_scale_cache, v_scale_cache = (
+                self._mixed_cache_views(kv_cache)
+            )
+            q_descale = k_descale = v_descale = None
+        elif self._is_per_token_head_quant:
             self._ensure_scale_caches(kv_cache)
             key_cache, value_cache = kv_cache.unbind(1)
             if key_cache.dtype == torch.uint8:
@@ -726,6 +751,14 @@ class TritonAttentionImpl(AttentionImpl):
             # we use direct Q, K, V tensors without caching
             return
         # Reshape the input keys and values and store them in the cache.
+        if self._kv_quant_mode.is_asymmetric:
+            key_cache, value_cache, k_scales, v_scales = self._mixed_cache_views(
+                kv_cache
+            )
+            triton_reshape_and_cache_flash_per_token_head_quant(
+                key, value, key_cache, value_cache, k_scales, v_scales, slot_mapping
+            )
+            return
         if self._is_per_token_head_quant:
             self._ensure_scale_caches(kv_cache)
             key_cache, value_cache = kv_cache.unbind(1)

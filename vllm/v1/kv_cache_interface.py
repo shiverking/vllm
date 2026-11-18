@@ -42,6 +42,8 @@ class KVQuantMode(IntEnum):
     INT8_PER_TOKEN_HEAD = 2  # per-token-head dynamic scales for int8
     FP8_PER_TOKEN_HEAD = 3  # per-token-head dynamic scales for fp8
     NVFP4 = 4  # packed fp4 data + fp8 block scales
+    INT8_K_BF16_V_PER_TOKEN_HEAD = 5
+    BF16_K_INT8_V_PER_TOKEN_HEAD = 6
 
     @property
     def is_per_token_head(self) -> bool:
@@ -49,7 +51,29 @@ class KVQuantMode(IntEnum):
         return self in (
             KVQuantMode.INT8_PER_TOKEN_HEAD,
             KVQuantMode.FP8_PER_TOKEN_HEAD,
+            KVQuantMode.INT8_K_BF16_V_PER_TOKEN_HEAD,
+            KVQuantMode.BF16_K_INT8_V_PER_TOKEN_HEAD,
         )
+
+    @property
+    def is_asymmetric(self) -> bool:
+        return self in (
+            KVQuantMode.INT8_K_BF16_V_PER_TOKEN_HEAD,
+            KVQuantMode.BF16_K_INT8_V_PER_TOKEN_HEAD,
+        )
+
+    @property
+    def cache_dtype_str(self) -> str:
+        """Return the storage format needed by a per-layer cache allocator."""
+        return {
+            KVQuantMode.NONE: "auto",
+            KVQuantMode.FP8_PER_TENSOR: "fp8",
+            KVQuantMode.INT8_PER_TOKEN_HEAD: "int8_per_token_head",
+            KVQuantMode.FP8_PER_TOKEN_HEAD: "fp8_per_token_head",
+            KVQuantMode.NVFP4: "nvfp4",
+            KVQuantMode.INT8_K_BF16_V_PER_TOKEN_HEAD: "int8_k_bf16_v_per_token_head",
+            KVQuantMode.BF16_K_INT8_V_PER_TOKEN_HEAD: "bf16_k_int8_v_per_token_head",
+        }[self]
 
     @property
     def is_nvfp4(self) -> bool:
@@ -65,6 +89,10 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return KVQuantMode.FP8_PER_TOKEN_HEAD
     if kv_cache_dtype == "nvfp4":
         return KVQuantMode.NVFP4
+    if kv_cache_dtype == "int8_k_bf16_v_per_token_head":
+        return KVQuantMode.INT8_K_BF16_V_PER_TOKEN_HEAD
+    if kv_cache_dtype == "bf16_k_int8_v_per_token_head":
+        return KVQuantMode.BF16_K_INT8_V_PER_TOKEN_HEAD
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("fp8"):
         return KVQuantMode.FP8_PER_TENSOR
     return KVQuantMode.NONE
@@ -172,7 +200,10 @@ class AttentionSpec(KVCacheSpec):
         # raw KV cache allocation so it must be budgeted here.
         if self.kv_quant_mode.is_per_token_head:
             real_page_size += (
-                2 * self.block_size * self.num_kv_heads * get_dtype_size(torch.float32)
+                (1 if self.kv_quant_mode.is_asymmetric else 2)
+                * self.block_size
+                * self.num_kv_heads
+                * get_dtype_size(torch.float32)
             )
         if self.page_size_padded is not None:
             assert self.page_size_padded >= real_page_size
@@ -181,6 +212,8 @@ class AttentionSpec(KVCacheSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
+        if self.kv_quant_mode.is_asymmetric:
+            return 3 * self.block_size * self.num_kv_heads * self.head_size
         if self.kv_quant_mode.is_nvfp4:
             # Packed layout: fp4 data + fp8 block scales per head.
             full_dim = nvfp4_kv_cache_full_dim(self.head_size)
@@ -293,6 +326,18 @@ class FullAttentionSpec(AttentionSpec):
 
     @property
     def real_page_size_bytes(self) -> int:
+        if self.kv_quant_mode.is_asymmetric:
+            k_bytes = self.head_size * (
+                1
+                if self.kv_quant_mode == KVQuantMode.INT8_K_BF16_V_PER_TOKEN_HEAD
+                else 2
+            )
+            v_bytes = self.head_size_v * (
+                1
+                if self.kv_quant_mode == KVQuantMode.BF16_K_INT8_V_PER_TOKEN_HEAD
+                else 2
+            )
+            return self.block_size * self.num_kv_heads * (k_bytes + v_bytes)
         if self.kv_quant_mode.is_nvfp4:
             # Packed layout per head: fp4 data + fp8 block scales.
             # fp4 data: head_size//2 bytes (2 fp4 values per byte)
