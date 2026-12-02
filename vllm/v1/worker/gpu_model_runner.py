@@ -6358,12 +6358,13 @@ class GPUModelRunner(
         if not supports_encoder_cudagraph(raw_model):
             return None
 
-        return EncoderCudaGraphManager(
+        manager = EncoderCudaGraphManager(
             vllm_config=self.vllm_config,
             device=self.device,
             dtype=self.dtype,
             model=cast(SupportsEncoderCudaGraph, raw_model),
         )
+        return manager if manager.config.modalities else None
 
     @torch.inference_mode()
     def _maybe_init_encoder_cudagraph_manager(self) -> None:

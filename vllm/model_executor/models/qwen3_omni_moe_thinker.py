@@ -230,6 +230,7 @@ class Qwen3OmniMoeAudioAttention(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor | None,
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         seq_length, _ = hidden_states.size()
         qkv, _ = self.qkv(hidden_states)
@@ -244,6 +245,7 @@ class Qwen3OmniMoeAudioAttention(nn.Module):
             value=v,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
         )
 
         attn_output = attn_output.view(seq_length, -1)
@@ -285,6 +287,7 @@ class Qwen3OmniMoeAudioEncoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: torch.Tensor | None,
+        sequence_lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -298,6 +301,7 @@ class Qwen3OmniMoeAudioEncoderLayer(nn.Module):
             hidden_states=hidden_states,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            sequence_lengths=sequence_lengths,
         )
         hidden_states = residual + hidden_states
 
@@ -325,6 +329,7 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         self,
         config: Qwen3OmniMoeAudioEncoderConfig,
         prefix: str = "",
+        enforce_eager: bool = False,
     ):
         super().__init__()
 
@@ -334,6 +339,7 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         self.n_window = config.n_window
         self.n_window_infer = config.n_window_infer
         self.conv_chunksize = config.conv_chunksize
+        self.enforce_eager = enforce_eager
 
         # Position embedding
         self.positional_embedding = SinusoidsPositionEmbedding(
@@ -422,22 +428,88 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
     def device(self) -> torch.device:
         return self.conv2d1.weight.device
 
+    @staticmethod
+    def _build_sequence_lengths(cu_chunk_lens: list[int]) -> torch.Tensor:
+        return torch.tensor(
+            cu_chunk_lens[1:], dtype=torch.int32, device="cpu"
+        ).contiguous()
+
     def forward(
         self,
         input_features: torch.Tensor,
         feature_lens: torch.Tensor,
         aftercnn_lens: torch.Tensor,
     ):
-        # Compute chunk information
-        chunk_num = torch.ceil(feature_lens / (self.n_window * 2)).long()
+        (
+            hidden_states,
+            cu_seqlens,
+            max_seqlen,
+            sequence_lengths,
+        ) = self._prepare_encoder_body_inputs(
+            input_features,
+            feature_lens,
+            aftercnn_lens,
+        )
+        projected, _ = self._forward_encoder_body(
+            hidden_states,
+            cu_seqlens,
+            max_seqlen,
+            sequence_lengths,
+        )
+        return projected
 
-        chunk_lengths = torch.tensor(
-            [self.n_window * 2] * chunk_num.sum(),
+    def _prepare_encoder_body_inputs(
+        self,
+        input_features: torch.Tensor,
+        feature_lens: torch.Tensor,
+        aftercnn_lens: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor,
+    ]:
+        padded_embed, chunk_lengths, sequence_lengths = (
+            self._prepare_padded_encoder_inputs(
+                input_features, feature_lens, aftercnn_lens
+            )
+        )
+        lengths_device = chunk_lengths.to(device=padded_embed.device, non_blocking=True)
+        indices = torch.arange(padded_embed.shape[1], device=padded_embed.device)
+        mask = indices.unsqueeze(0) < lengths_device.unsqueeze(1)
+        hidden_states = padded_embed[mask]
+        cu_seqlens = async_tensor_h2d(
+            [0, *sequence_lengths.tolist()],
+            dtype=torch.int32,
+            device=hidden_states.device,
+        ).cumsum(-1, dtype=torch.int32)
+        max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
+        return hidden_states, cu_seqlens, max_seqlen, sequence_lengths
+
+    def _prepare_padded_encoder_inputs(
+        self,
+        input_features: torch.Tensor,
+        feature_lens: torch.Tensor,
+        aftercnn_lens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return CNN output plus CPU chunk/attention lengths, before compaction.
+
+        A backend can gather valid tokens inside its body graph without creating
+        a device boolean mask or uploading otherwise unused cumulative lengths.
+        The eager caller keeps the original boolean-indexing path.
+        """
+        feature_lens_cpu = feature_lens.to(device="cpu", dtype=torch.long)
+        aftercnn_lens_cpu = aftercnn_lens.to(device="cpu", dtype=torch.long)
+        chunk_num = torch.ceil(feature_lens_cpu / (self.n_window * 2)).long()
+
+        chunk_lengths = torch.full(
+            (int(chunk_num.sum()),),
+            self.n_window * 2,
             dtype=torch.long,
-            device=feature_lens.device,
+            device="cpu",
         )
         tail_chunk_index = F.pad(chunk_num, (1, 0), value=-1).cumsum(0)[1:]
-        chunk_lengths[tail_chunk_index] = feature_lens % (self.n_window * 2)
+        chunk_lengths[tail_chunk_index] = feature_lens_cpu % (self.n_window * 2)
         chunk_lengths[chunk_lengths == 0] = self.n_window * 2
 
         # Split input features into chunks and pad
@@ -446,17 +518,33 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
             chunk_list, batch_first=True
         ).transpose(1, 2)
 
-        # Compute feature lengths after CNN
         feature_lens_after_cnn = self._get_cnn_output_lengths(chunk_lengths)
-        # Vectorized mask creation: avoid creating many small tensors
-        max_len_after_cnn = feature_lens_after_cnn.max().item()
-        indices = torch.arange(max_len_after_cnn, device=padded_feature.device)
-        padded_mask_after_cnn = indices.unsqueeze(0) < feature_lens_after_cnn.unsqueeze(
-            1
-        )
+        max_len_after_cnn = int(feature_lens_after_cnn.max())
 
         # Add channel dimension for conv2d
         padded_feature = padded_feature.unsqueeze(1)
+        padded_embed = self._forward_cnn_frontend(padded_feature)
+
+        # Compute cumulative sequence lengths for chunked attention
+        cu_chunk_lens = [0]
+        window_aftercnn = max_len_after_cnn * (
+            self.n_window_infer // (self.n_window * 2)
+        )
+        for cnn_len in aftercnn_lens_cpu.tolist():
+            num_full_chunks = cnn_len // window_aftercnn
+            remainder = cnn_len % window_aftercnn
+            cu_chunk_lens.extend([window_aftercnn] * num_full_chunks)
+            if remainder:
+                cu_chunk_lens.append(remainder)
+        sequence_lengths = self._build_sequence_lengths(cu_chunk_lens)
+        return padded_embed, feature_lens_after_cnn, sequence_lengths
+
+    def _forward_cnn_frontend(self, padded_feature: torch.Tensor) -> torch.Tensor:
+        """Encode independent chunks; packing and valid-token selection stay outside.
+
+        Input is [chunks, 1, mel bins, time]. Keep the original convolution
+        chunk limit even when no backend graph wrapper is installed.
+        """
 
         # Apply convolutional layers (chunk if needed to avoid OOM)
         if padded_feature.size(0) <= self.conv_chunksize:
@@ -486,44 +574,27 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
             .unsqueeze(0)
             .to(padded_embed.dtype)
         )
-        padded_embed = padded_embed + positional_embedding
+        return padded_embed + positional_embedding
 
-        # Extract valid hidden states and compute cu_seqlens
-        hidden_states = padded_embed[padded_mask_after_cnn]
-
-        # Compute cumulative sequence lengths for chunked attention
-        cu_chunk_lens = [0]
-        window_aftercnn = padded_mask_after_cnn.shape[-1] * (
-            self.n_window_infer // (self.n_window * 2)
-        )
-        # Use tolist() for efficient batch conversion from tensor to Python
-        for cnn_len in aftercnn_lens.tolist():
-            num_full_chunks = cnn_len // window_aftercnn
-            remainder = cnn_len % window_aftercnn
-            cu_chunk_lens.extend([window_aftercnn] * num_full_chunks)
-            if remainder:
-                cu_chunk_lens.append(remainder)
-        cu_seqlens = async_tensor_h2d(
-            cu_chunk_lens, dtype=torch.int32, device=aftercnn_lens.device
-        ).cumsum(-1, dtype=torch.int32)
-
-        max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
-
-        # Apply transformer layers
+    def _forward_encoder_body(
+        self,
+        hidden_states: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: torch.Tensor | None,
+        sequence_lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return projected embeddings and the normalized encoder features."""
         for encoder_layer in self.layers:
             hidden_states = encoder_layer(
                 hidden_states,
                 cu_seqlens,
                 max_seqlen,
+                sequence_lengths,
             )
 
-        # Apply output layers
-        hidden_states = self.ln_post(hidden_states)
-        hidden_states = self.proj1(hidden_states)
-        hidden_states = self.act(hidden_states)
-        hidden_states = self.proj2(hidden_states)
-
-        return hidden_states
+        hidden = self.ln_post(hidden_states)
+        projected = self.proj2(self.act(self.proj1(hidden)))
+        return projected, hidden
 
     def _get_cnn_output_lengths(self, input_lengths: torch.Tensor) -> torch.Tensor:
         """Compute output lengths after the three conv2d layers."""
@@ -531,6 +602,11 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         for _ in range(3):
             lengths = (lengths - 1) // 2 + 1
         return lengths
+
+    def get_attention_window_tokens(self) -> int:
+        chunk_tokens = self.n_window * 2
+        cnn_tokens = int(self._get_cnn_output_lengths(torch.tensor([chunk_tokens]))[0])
+        return cnn_tokens * (self.n_window_infer // chunk_tokens)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights with mapping from HuggingFace format."""
@@ -1725,6 +1801,7 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             self.audio_tower = Qwen3OmniMoeAudioEncoder(
                 thinker_config.audio_config,
                 prefix=maybe_prefix(prefix, "audio_tower"),
+                enforce_eager=vllm_config.model_config.enforce_eager,
             )
 
         self.use_deepstack = hasattr(
